@@ -6,9 +6,10 @@
  * Text uses Charis SIL serif (font_serif.h): TOTAL digits large, session under TOTAL,
  * PAUSE / DO IT in the daisy center. A phone-style battery glyph sits top-right.
  *
- * Tap starts or pauses and gives a short quiet beep. Double tap clears
- * the current session. Timer never stops at 1h.
- * Display: ST7789V2 240x280 SPI. Touch: CST816T I2C 0x15.
+ * Tap on the daisy starts or pauses (short quiet beep). Double tap on the
+ * daisy clears CURRENT TIME to 00:00:00; TOTAL is kept. Reboot also clears
+ * CURRENT TIME so the daisy starts empty; TOTAL persists in NVS.
+ * Timer never stops at 1h. Display: ST7789V2 240x280 SPI. Touch: CST816T I2C 0x15.
  *
  * PWR (SYS_OUT, GPIO40, active low) toggles the screen. Turning it off
  * enters light sleep. A stopped timer sleeps until the next press. A
@@ -294,22 +295,19 @@ static void storage_init(void)
         return;
     }
     uint64_t total = 0;
-    uint64_t session = 0;
     nvs_get_u64(handle, "total", &total);
-    nvs_get_u64(handle, "session", &session);
     nvs_close(handle);
 
     s_total_us = (int64_t)total;
-    s_session_us = (int64_t)session;
     if (s_total_us < 0) {
         s_total_us = 0;
     }
-    if (s_session_us < 0) {
-        s_session_us = 0;
-    }
+    /* CURRENT TIME / daisy always start fresh after reboot. */
+    s_session_us = 0;
+    s_running = false;
     snap_stored_to_sec();
-    ESP_LOGI(TAG, "loaded session %lld s, total %lld s",
-             (long long)(s_session_us / SEC_US),
+    persist();
+    ESP_LOGI(TAG, "loaded total %lld s; session cleared for new daisy",
              (long long)(s_total_us / SEC_US));
 }
 
@@ -888,13 +886,7 @@ static bool touch_sample(uint16_t *x, uint16_t *y, bool force)
     }
     *x = (uint16_t)(((raw[1] & 0x0F) << 8) | raw[2]);
     *y = (uint16_t)(((raw[3] & 0x0F) << 8) | raw[4]);
-    /* Match 180° display orientation. */
-    if (*x < LCD_W) {
-        *x = (uint16_t)(LCD_W - 1 - *x);
-    }
-    if (*y < LCD_H) {
-        *y = (uint16_t)(LCD_H - 1 - *y);
-    }
+    /* Display mirror is false/false — touch already matches framebuffer axes. */
     return true;
 }
 
@@ -919,10 +911,20 @@ static void timer_pause(int64_t now)
     ESP_LOGI(TAG, "pause");
 }
 
+/*
+ * Reset always clears CURRENT TIME. Seconds already earned stay in TOTAL:
+ * while running, every session second is mirrored into TOTAL (see
+ * total_at / checkpoint); any still-live delta is folded in here first.
+ */
 static void timer_reset(int64_t now)
 {
-    checkpoint(now, true);
+    if (s_running) {
+        s_total_us += run_delta_us(now);
+        s_running = false;
+        s_run_origin_us = now;
+    }
     s_session_us = 0;
+    snap_stored_to_sec();
     persist();
     s_dirty = true;
     ESP_LOGI(TAG, "reset");
@@ -1005,6 +1007,26 @@ static void beep_resume(void)
     ledc_timer_resume(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0);
 }
 
+/*
+ * Hit target: a circle from the daisy center whose diameter is the full
+ * daisy sprite (yellow hub + all petals). Not the yellow center alone,
+ * and not the whole LCD.
+ */
+static bool touch_on_daisy(int x, int y)
+{
+    int dx;
+    int dy;
+    /* Diameter == DAISY_W; radius from dial center covers every petal tip. */
+    const int r = DAISY_W / 2;
+
+    if (x < 0 || y < 0 || x >= LCD_W || y >= LCD_H) {
+        return false;
+    }
+    dx = x - DIAL_CX;
+    dy = y - DIAL_CY;
+    return (dx * dx + dy * dy) <= (r * r);
+}
+
 static void touch_poll(int64_t now)
 {
     static int phase;
@@ -1017,6 +1039,7 @@ static void touch_poll(int64_t now)
     static bool arm;
     static int64_t arm_us;
     static bool reset_gesture;
+    static bool arm_did_start; /* first tap of a possible double-tap started the timer */
     uint16_t x = 0;
     uint16_t y = 0;
 
@@ -1024,28 +1047,27 @@ static void touch_poll(int64_t now)
         phase = 0;
         arm = false;
         reset_gesture = false;
+        arm_did_start = false;
         s_touch_reset = false;
         s_touch_irq = false;
     }
     bool pressed = touch_sample(&x, &y, phase != 0);
-    bool on_screen = x < LCD_W && y < LCD_H;
+    bool on_daisy = touch_on_daisy(x, y);
 
     if (phase == 0) {
-        if (pressed) {
+        /* Ignore presses outside the daisy diameter. */
+        if (pressed && on_daisy) {
             phase = 1;
             down_us = now;
             moved = false;
-            have_anchor = false;
+            have_anchor = true;
+            x0 = x;
+            y0 = y;
             reset_gesture = arm && (now - arm_us) <= DOUBLE_US;
-            if (on_screen) {
-                x0 = x;
-                y0 = y;
-                have_anchor = true;
-            }
         }
     } else if (phase == 1) {
         if (pressed) {
-            if (on_screen) {
+            if (on_daisy) {
                 if (!have_anchor) {
                     x0 = x;
                     y0 = y;
@@ -1054,25 +1076,41 @@ static void touch_poll(int64_t now)
                            (y > y0 ? y - y0 : y0 - y) > MOVE_PX) {
                     moved = true;
                 }
+            } else if (have_anchor) {
+                /* Finger left the daisy — cancel the gesture. */
+                moved = true;
             }
         } else {
             phase = 2;
             up_us = now;
         }
-    } else if (pressed) {
+    } else if (pressed && on_daisy) {
         phase = 1;
     } else if (now - up_us >= TAP_DEBOUNCE_US) {
         int64_t held = up_us - down_us;
-        bool tap = !moved && held >= TAP_MIN_US && held <= TAP_MAX_US;
+        bool tap = have_anchor && !moved && held >= TAP_MIN_US && held <= TAP_MAX_US;
         phase = 0;
         if (reset_gesture) {
             if (tap) {
+                /*
+                 * First tap already toggled. If it started a paused session,
+                 * undo that start without crediting the accidental run — the
+                 * prior session seconds are already in TOTAL. If it paused a
+                 * running session, those seconds were checkpointed into TOTAL.
+                 * Then always clear CURRENT TIME.
+                 */
+                if (arm_did_start && s_running) {
+                    s_running = false;
+                    s_run_origin_us = now;
+                }
                 timer_reset(now);
                 beep(now);
             }
             arm = false;
+            arm_did_start = false;
             reset_gesture = false;
         } else if (tap) {
+            arm_did_start = !s_running;
             if (s_running) {
                 timer_pause(now);
             } else {
@@ -1086,6 +1124,7 @@ static void touch_poll(int64_t now)
 
     if (arm && phase == 0 && (now - arm_us) > DOUBLE_US) {
         arm = false;
+        arm_did_start = false;
     }
 }
 
